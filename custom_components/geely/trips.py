@@ -78,6 +78,54 @@ def _average(distance_km: float, duration_s: float | None) -> float | None:
     return round(speed, 1)
 
 
+def _ensure(book: dict) -> None:
+    book.setdefault("open", None)
+    book.setdefault("trips", [])
+    book.setdefault("ledger", [])
+    book.setdefault("charging", None)
+    book.setdefault("charge_ended", None)
+    book.setdefault("reset_at", None)
+
+
+def _ledger_row(trip: dict) -> dict | None:
+    """One finished drive, without its route. None when the drop is too small."""
+    if _kwh_per_100(trip) is None:
+        return None
+    start = _num(trip.get("start_pct"))
+    end = _num(trip.get("end_pct"))
+    km = _distance_km(trip)
+    if start is None or end is None:
+        return None
+    return {
+        "started": trip.get("started"),
+        "ended": trip.get("ended"),
+        "distance_km": round(km, 3),
+        "kwh": round((start - end) / 100.0 * PACK_KWH, 3),
+    }
+
+
+def _window(rows: list[dict]) -> dict[str, Any]:
+    """Distance-weighted kWh/100 km across the given drives."""
+    km = 0.0
+    kwh = 0.0
+    count = 0
+    for row in rows:
+        distance = _num(row.get("distance_km"))
+        energy = _num(row.get("kwh"))
+        if distance is None or energy is None or distance <= 0 or energy <= 0:
+            continue
+        km += distance
+        kwh += energy
+        count += 1
+    if count == 0:
+        return {"rate": None, "km": None, "drives": 0}
+    return {
+        "rate": round(kwh / km * 100.0, 2),
+        "km": round(km, 1),
+        "drives": count,
+    }
+
+
 def _kwh_per_100(trip: dict | None) -> float | None:
     """Percent dropped times the pack size, over the kilometres of one drive."""
     if not isinstance(trip, dict):
@@ -171,13 +219,19 @@ class TripLog:
             return
         with self._lock:
             books = self._ready()
-            book = books.setdefault(vin, {"open": None, "trips": []})
+            book = books.setdefault(vin, {})
+            _ensure(book)
             engine = sample.get("engine_on")
             odometer = _num(sample.get("odometer_km"))
             if engine is True:
                 self._running(book, sample, when, odometer)
             elif engine is False:
                 self._stopped(book, sample, when, odometer)
+            charging = sample.get("charging")
+            if isinstance(charging, bool):
+                if book.get("charging") is True and not charging:
+                    book["charge_ended"] = when
+                book["charging"] = charging
             self._save()
 
     def summary(self, vin: str) -> dict[str, Any]:
@@ -198,20 +252,56 @@ class TripLog:
                 "trips": rows,
             }
 
-    def kwh_per_100(self, vin: str) -> float | None:
-        """kWh/100 km from the battery used on the open drive, or the last one.
+    def reset(self, vin: str, when: float) -> None:
+        """Start the since-reset window now. Finished drives stay stored."""
+        if not vin:
+            return
+        with self._lock:
+            book = self._ready().setdefault(vin, {})
+            _ensure(book)
+            book["reset_at"] = when
+            self._save()
 
-        The car does not send a trip consumption, so this is the percent
-        dropped times the published pack size, divided by the kilometres.
+    def windows(self, vin: str) -> dict[str, Any]:
+        """Trip, since charge, all time, and since reset.
+
+        All time, since charge, and since reset are total energy over total
+        kilometres. Trip is the last finished drive. An open drive and a car
+        that is only charging are left out.
         """
         with self._lock:
             book = self._ready().get(vin) or {}
-            trip = book.get("open")
-            rate = _kwh_per_100(trip)
-            if rate is None:
-                saved = book.get("trips") or []
-                rate = _kwh_per_100(saved[-1] if saved else None)
-            return rate
+            ledger = [row for row in book.get("ledger") or [] if isinstance(row, dict)]
+            last = _window(ledger[-1:])
+            everything = _window(ledger)
+            charge_ended = _num(book.get("charge_ended"))
+            after_charge = [
+                row for row in ledger
+                if charge_ended is not None
+                and (_num(row.get("started")) or -1) >= charge_ended
+            ]
+            reset_at = _num(book.get("reset_at"))
+            after_reset = [
+                row for row in ledger
+                if reset_at is not None
+                and (_num(row.get("started")) or -1) >= reset_at
+            ]
+            charged = _window(after_charge)
+            cleared = _window(after_reset)
+            return {
+                "trip": last["rate"],
+                "trip_km": last["km"],
+                "trip_drives": last["drives"],
+                "all_time": everything["rate"],
+                "all_time_km": everything["km"],
+                "all_time_drives": everything["drives"],
+                "since_charge": charged["rate"],
+                "since_charge_km": charged["km"],
+                "since_charge_drives": charged["drives"],
+                "since_reset": cleared["rate"],
+                "since_reset_km": cleared["km"],
+                "since_reset_drives": cleared["drives"],
+            }
 
     def tracks(self) -> dict[str, Any]:
         """Every saved drive, newest first, for the trips page."""
@@ -269,6 +359,9 @@ class TripLog:
             book["trips"].append(trip)
             if len(book["trips"]) > _MAX_TRIPS:
                 book["trips"] = book["trips"][-_MAX_TRIPS:]
+            row = _ledger_row(trip)
+            if row is not None:
+                book["ledger"].append(row)
         book["open"] = None
 
     def _note_charge(self, trip: dict, sample: dict, *, opening: bool) -> None:
@@ -304,11 +397,19 @@ class TripLog:
             if isinstance(vin, str) and isinstance(book, dict):
                 trips = [item for item in book.get("trips") or [] if isinstance(item, dict)]
                 opened = book.get("open") if isinstance(book.get("open"), dict) else None
-                books[vin] = {"open": opened, "trips": trips[-_MAX_TRIPS:]}
+                ledger = [row for row in book.get("ledger") or [] if isinstance(row, dict)]
+                books[vin] = {
+                    "open": opened,
+                    "trips": trips[-_MAX_TRIPS:],
+                    "ledger": ledger,
+                    "charging": book.get("charging") if isinstance(book.get("charging"), bool) else None,
+                    "charge_ended": _num(book.get("charge_ended")),
+                    "reset_at": _num(book.get("reset_at")),
+                }
         return books
 
     def _save(self) -> None:
-        payload = {"version": 1, "cars": self._books or {}}
+        payload = {"version": 2, "cars": self._books or {}}
         temporary = self._path + ".tmp"
         directory = os.path.dirname(self._path)
         if directory:

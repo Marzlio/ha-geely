@@ -96,3 +96,71 @@ def listed(items: list | None) -> list[tuple[str, bool]] | None:
         "Parking comfort": enabled("parking_comfortable_2"),
     }
     return [(name, bool(found[name])) for name in LABELS]
+
+
+def controls(items: list | None) -> dict[str, Any]:
+    """Which commands this car's catalogue allows, and which body each uses.
+
+    An empty catalogue allows nothing. A missing catalogue is not treated as
+    permission to send a command.
+    """
+    none: dict[str, Any] = {
+        "lock": False, "boot": None, "frunk": False, "find": False,
+        "climate": None, "temp_min": 16, "temp_max": 28, "temp_step": 1.0,
+        "windows": None, "charge_switch": False, "schedule": None,
+    }
+    if not items:
+        return none
+    by_id = {x.get("functionId"): x for x in items if isinstance(x, dict) and x.get("functionId")}
+
+    def enabled(function_id: str) -> bool:
+        entry = by_id.get(function_id)
+        return bool(entry and entry.get("valueEnable") in (True, "true", "True", 1, "1"))
+
+    unlock = by_id.get("remote_control_unlock_2") or {}
+    unlock_targets = _split(unlock.get("valueEnum")) | _split(_params(unlock).get("door"))
+    lock_1_0 = by_id.get("remote_lock_unlock") or {}
+    devices = {d.lower() for d in (
+        _split(lock_1_0.get("valueEnum"))
+        | _split(_params(lock_1_0).get("door"))
+        | _split(_params(lock_1_0).get("control_devices")))}
+    out = dict(none)
+    out["lock"] = any(enabled(f) for f in (
+        "door_lock_switch_control", "remote_control_lock_2",
+        "remote_control_unlock_2", "remote_lock_unlock"))
+    if enabled("remote_trunk_unlock") and not enabled("remote_control_unlock_2"):
+        out["boot"] = "rtu"
+    elif enabled("remote_control_open_2") or (
+            enabled("remote_control_unlock_2") and "trunk" in unlock_targets):
+        out["boot"] = "rdu"
+    out["frunk"] = enabled("remote_lock_unlock") and "front_trunk" in devices
+    out["find"] = enabled("honk_flash")
+    if any(enabled(row) for row in _CLIMATE_ROWS):
+        out["climate"] = "rce_2"
+        out["temp_min"] = 15.5
+        out["temp_max"] = 28.5
+        out["temp_step"] = 0.5
+    elif enabled("remote_air_condition_switch"):
+        out["climate"] = "rce"
+        vr = str((by_id["remote_air_condition_switch"].get("valueRange") or ""))
+        try:
+            lo, hi = (float(part) for part in vr.split("|"))
+        except ValueError:
+            pass
+        else:
+            out["temp_min"] = float(int(lo) if lo == int(lo) else int(lo) + 1)
+            out["temp_max"] = float(int(hi))
+    if enabled("remote_control_window_2") or enabled("remote_control_ventilate_2"):
+        out["windows"] = "rws_2"
+    elif any(enabled(f) for f in (
+            "remote_window_open", "remote_window_close", "remote_window_ventilate")):
+        out["windows"] = "rws"
+    out["charge_switch"] = enabled("remote_charge_2")
+    apt = by_id.get("remote_appointment_charging") or {}
+    if enabled("apt_charging_single_cycle_G2"):
+        out["schedule"] = "slot_6"
+    elif "remote_charge_1_chargestarttime" in _params(apt) and enabled("remote_appointment_charging"):
+        out["schedule"] = "slot_2"
+    elif enabled("remote_appointment_charging"):
+        out["schedule"] = "slot_6"
+    return out

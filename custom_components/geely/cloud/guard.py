@@ -3,9 +3,9 @@
 Every outbound request passes check() before a socket is opened. A request
 that is not on the list raises OutboundRefused and goes nowhere. The list
 holds sign-in, the vehicle list, the device certificate, the session exchange
-the reads of the car, and one request that asks the car to upload a fresh
-status. That is the same request the Geely app sends when its map is opened.
-It wakes the car. The tests pin the list.
+the reads of the car, the request that asks the car to upload a fresh
+status, and the charging schedule. Commands such as lock and climate use
+the same upload path. The tests pin the list.
 """
 from __future__ import annotations
 
@@ -53,6 +53,10 @@ ALLOWED: tuple[tuple[str, str, str, str], ...] = (
      rf"/geelyTCAccess/tcservices/capability/{_VEHICLE}"),
     ("ask the car to upload its status", "PUT", _READ_HOSTS,
      rf"/remote-control/vehicle/telematics/{_VEHICLE}"),
+    ("read the charging schedule", "GET", _READ_HOSTS,
+     rf"/charge-server/ecarx_charge_set/{_VEHICLE}"),
+    ("set the charging schedule", "POST", _READ_HOSTS,
+     rf"/charge-server/ecarx_charge_set/{_VEHICLE}"),
 )
 
 _COMPILED = tuple(

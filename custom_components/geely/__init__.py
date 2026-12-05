@@ -1,4 +1,4 @@
-"""Geely Home Assistant integration. Sign-in and status reads only.
+"""Geely Home Assistant integration. Status reads, and the car's own commands.
 
 Home Assistant is imported inside the setup functions so the status parser
 can be tested without Home Assistant installed.

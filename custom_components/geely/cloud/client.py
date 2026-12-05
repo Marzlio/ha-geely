@@ -1,11 +1,11 @@
-"""Sign-in and read calls against the Geely cloud. Reads only.
+"""Sign-in, reads, and the commands the Geely app sends.
 
 Ported from api.py and config_flow.py of the published integration
 YossiKon/geely-connect, itself derived from nitaybz/geely-global-ha (both
 MIT, see NOTICE.txt). This port keeps the account sign-in, the vehicle list,
-the device certificate, the session exchange and two reads of the car. The
-published client's command methods were not ported, and guard.py refuses any
-request outside that list.
+the device certificate, the session exchange, the reads of the car, and the
+commands the app sends for the features this car's catalogue lists.
+guard.py refuses any request outside that list.
 
 Nothing in this module logs, and no error it raises carries a value from an
 account or a car: errors hold a fixed kind and, at most, the short result
@@ -614,6 +614,44 @@ class GeelyClient:
         reply = self._signed(
             account, link, "PUT",
             f"/remote-control/vehicle/telematics/{link.vin}", body)
+        code = _code_of(reply)
+        if code is not None and code not in _STATUS_OK_CODES:
+            raise GeelyError("upstream", code)
+
+    def send_telematics(self, account: Account, link: VehicleLink, body: dict) -> None:
+        """Send one command the app sends on the telematics path."""
+        raw = json.dumps(body, separators=(",", ":")).encode()
+        reply = self._signed(
+            account, link, "PUT",
+            f"/remote-control/vehicle/telematics/{link.vin}", raw)
+        code = _code_of(reply)
+        if code is not None and code not in _STATUS_OK_CODES:
+            raise GeelyError("upstream", code)
+
+    def read_charge_schedule(self, account: Account, link: VehicleLink,
+                             biz: str) -> dict | None:
+        """The saved charging window, or None when the read did not succeed."""
+        if biz not in ("2", "6"):
+            return None
+        target = f"/charge-server/ecarx_charge_set/{link.vin}?bizType={biz}"
+        try:
+            reply = self._read(account, link, target)
+        except GeelyError as exc:
+            if exc.kind == "auth":
+                raise
+            return None
+        code = _code_of(reply)
+        if code is not None and code not in _STATUS_OK_CODES:
+            return None
+        data = reply.get("data")
+        return data if isinstance(data, dict) else None
+
+    def set_charge_schedule(self, account: Account, link: VehicleLink, body: dict) -> None:
+        """Turn the saved charging window on or off."""
+        raw = json.dumps(body, separators=(",", ":")).encode()
+        reply = self._signed(
+            account, link, "POST",
+            f"/charge-server/ecarx_charge_set/{link.vin}", raw)
         code = _code_of(reply)
         if code is not None and code not in _STATUS_OK_CODES:
             raise GeelyError("upstream", code)

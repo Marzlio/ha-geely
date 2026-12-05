@@ -29,7 +29,10 @@ WAKE_SETTLE_SECONDS = 8
 # Published pack size for this E2. The car does not send it.
 PACK_KWH = 39.4
 
-PLATFORMS = ("sensor", "binary_sensor", "device_tracker", "button")
+PLATFORMS = (
+    "sensor", "binary_sensor", "device_tracker", "button",
+    "lock", "climate", "cover", "switch",
+)
 
 
 @dataclass(frozen=True)
@@ -67,8 +70,10 @@ SENSORS: tuple[SensorSpec, ...] = (
     SensorSpec("days_to_service", "Days to service", "d", None, None),
     SensorSpec("time_to_full_min", "Time to full charge", None, None, None),
     SensorSpec("charge_kw", "Charge power", "kW", "power"),
-    SensorSpec("consumption_kwh_100", "Average consumption", "kWh/100km"),
     SensorSpec("trip_consumption_kwh_100", "Trip consumption", "kWh/100km"),
+    SensorSpec("since_charge_kwh_100", "Since charge", "kWh/100km"),
+    SensorSpec("consumption_kwh_100", "All-time consumption", "kWh/100km"),
+    SensorSpec("since_reset_kwh_100", "Since reset", "kWh/100km"),
     SensorSpec("tyre_driver_kpa", "Tyre pressure, driver", "kPa", "pressure"),
     SensorSpec("tyre_passenger_kpa", "Tyre pressure, passenger", "kPa", "pressure"),
     SensorSpec("tyre_driver_rear_kpa", "Tyre pressure, rear driver side", "kPa", "pressure"),

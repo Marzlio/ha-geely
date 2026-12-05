@@ -16,6 +16,13 @@ from .const import CONF_VEHICLES, PACK_KWH, SENSORS
 from .coordinator import GeelyCoordinator
 from .entity import GeelyEntity
 
+_USAGE = {
+    "trip_consumption_kwh_100": ("trip_consumption_source", "trip_km", "trip_drives"),
+    "since_charge_kwh_100": ("since_charge_source", "since_charge_km", "since_charge_drives"),
+    "consumption_kwh_100": ("consumption_source", "all_time_km", "all_time_drives"),
+    "since_reset_kwh_100": ("since_reset_source", "since_reset_km", "since_reset_drives"),
+}
+
 _DEVICE = {
     "battery": SensorDeviceClass.BATTERY,
     "distance": SensorDeviceClass.DISTANCE,
@@ -90,14 +97,15 @@ class GeelySensor(GeelyEntity, SensorEntity):
                 "supply": self.car.get("charge_kind"),
                 "pack_kwh": PACK_KWH if self.car.get("charge_source") == "estimated" else None,
             }
-        if self._key in ("consumption_kwh_100", "trip_consumption_kwh_100"):
-            source_key = (
-                "consumption_source" if self._key == "consumption_kwh_100"
-                else "trip_consumption_source")
+        usage = _USAGE.get(self._key)
+        if usage is not None:
+            source_key, km_key, drives_key = usage
             source = self.car.get(source_key)
             return {
                 "source": source,
                 "pack_kwh": PACK_KWH if source == "estimated" else None,
+                "km": self.car.get(km_key),
+                "drives": self.car.get(drives_key),
             }
         return {}
 

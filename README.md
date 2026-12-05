@@ -42,16 +42,28 @@ direction, 12 V voltage, service distance and days, charge connection,
 charge power, and time to full in hours and minutes. Charge power is the measured kilowatts
 when the car sends volts and amps. Otherwise it is estimated from the
 percent still to charge, the car's time to full, and the published
-39.4 kWh pack. Average consumption is the figure the car sends, or,
-when it does not, the energy left in that pack divided by the range it
-is showing. Trip consumption is the battery used on a recorded drive,
-once that drive is at least 5 km and the battery has dropped a percent.
+39.4 kWh pack. Trip consumption is the last finished drive. Since
+charge starts again when a charge ends. All-time consumption is every
+finished drive kept in the record. Since reset starts when you press
+**Reset consumption**. A drive counts once it is at least 5 km and the
+battery has dropped a percent. Charging does not move these numbers. The
+route list still keeps only the latest 40 drives.
 The attribute `source` says which. On the E2 the cloud sends a constant
 1 for days to service, so that sensor stays empty and the distance to
 service is the reading that counts. Tyre pressures when the
 car sends them, engine, park brake,
 seatbelts, doors, boot, bonnet, locks, charging, and the last reported
 position are entities you can use now.
+
+## Commands
+
+A control is created only when this car's catalogue lists it. On this E2
+those are the doors, the boot, the front trunk, air conditioning, the
+windows, find the car, flash the lights, and the charging schedule. The
+schedule switch keeps the window already saved in the Geely app and only
+turns it on or off. This E2 has no start or stop charge command, so that
+switch is not created. Each command wakes the car, the same way a tap in
+the app does.
 
 The **Full status** sensor keeps every field for a later dashboard. Its
 attributes are `status` (the whole main reply), `state` (the second status

@@ -20,10 +20,23 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     coordinator: GeelyCoordinator = entry.runtime_data
-    async_add_entities(
-        GeelyFetch(coordinator, car["vin"])
-        for car in entry.data.get(CONF_VEHICLES, [])
-    )
+    cars = entry.data.get(CONF_VEHICLES, [])
+    entities = []
+    for car in cars:
+        vin = car["vin"]
+        caps = coordinator.controls_for(vin)
+        entities.append(GeelyFetch(coordinator, vin))
+        entities.append(GeelyResetConsumption(coordinator, vin))
+        if caps.get("find"):
+            entities.append(GeelyCommand(coordinator, vin, "find", "Find car", "find"))
+            entities.append(GeelyCommand(coordinator, vin, "lights", "Flash lights", "lights"))
+        if caps.get("boot"):
+            entities.append(GeelyCommand(coordinator, vin, "boot", "Release boot", "boot"))
+        if caps.get("frunk"):
+            entities.append(GeelyCommand(coordinator, vin, "frunk", "Release front trunk", "frunk"))
+        if caps.get("windows"):
+            entities.append(GeelyCommand(coordinator, vin, "vent", "Vent windows", "windows_vent"))
+    async_add_entities(entities)
 
 
 class GeelyFetch(GeelyEntity, ButtonEntity):
@@ -34,3 +47,25 @@ class GeelyFetch(GeelyEntity, ButtonEntity):
 
     async def async_press(self) -> None:
         await self.coordinator.async_fetch(self._vin)
+
+
+class GeelyResetConsumption(GeelyEntity, ButtonEntity):
+    """One press starts the since-reset consumption window."""
+
+    def __init__(self, coordinator: GeelyCoordinator, vin: str) -> None:
+        super().__init__(coordinator, vin, "reset_consumption", "Reset consumption")
+
+    async def async_press(self) -> None:
+        await self.coordinator.async_reset_consumption(self._vin)
+
+
+class GeelyCommand(GeelyEntity, ButtonEntity):
+    """One press sends one command the app sends."""
+
+    def __init__(self, coordinator: GeelyCoordinator, vin: str,
+                 key: str, name: str, action: str) -> None:
+        super().__init__(coordinator, vin, key, name)
+        self._action = action
+
+    async def async_press(self) -> None:
+        await self.coordinator.async_command(self._vin, self._action)

@@ -168,10 +168,9 @@ class Duration(unittest.TestCase):
 
 
 class Consumption(unittest.TestCase):
-    def test_average_is_estimated_from_the_range_when_the_car_omits_it(self):
+    def test_a_missing_consumption_is_not_invented_from_the_range(self):
         rate = consumption(_sample())
-        self.assertEqual(rate["consumption_kwh_100"], 11.45)
-        self.assertEqual(rate["consumption_source"], "estimated")
+        self.assertIsNone(rate["consumption_kwh_100"])
         self.assertIsNone(rate["trip_consumption_kwh_100"])
 
     def test_a_reported_average_is_kept(self):
@@ -209,9 +208,173 @@ class Consumption(unittest.TestCase):
             "battery_pct": 71, "latitude": -25.1, "longitude": 28.1,
         }
         log.observe("CAR", start)
-        self.assertIsNone(log.kwh_per_100("CAR"))
+        blank = log.windows("CAR")
+        self.assertIsNone(blank["trip"])
+        self.assertIsNone(blank["all_time"])
         log.observe("CAR", end)
-        self.assertEqual(log.kwh_per_100("CAR"), 12.49)
+        done = log.windows("CAR")
+        self.assertEqual(done["trip"], 12.49)
+        self.assertEqual(done["all_time"], 12.49)
+        self.assertIsNone(done["since_charge"])
+        self.assertIsNone(done["since_reset"])
+
+    def test_average_is_the_finished_trips_and_charging_does_not_move_it(self):
+        import os
+        import tempfile
+
+        from custom_components.geely.trips import TripLog
+
+        folder = tempfile.mkdtemp()
+        log = TripLog(os.path.join(folder, "trips.json"))
+
+        def drive(start_t, start_km, start_pct, end_pct, lon):
+            log.observe("CAR", {
+                "t": start_t, "engine_on": True, "odometer_km": start_km,
+                "battery_pct": start_pct, "latitude": -25.0, "longitude": lon,
+            })
+            log.observe("CAR", {
+                "t": start_t + 1000, "engine_on": False,
+                "odometer_km": start_km + 39.4, "battery_pct": end_pct,
+                "latitude": -25.1, "longitude": lon + 0.1,
+            })
+
+        drive(1_000, 100.0, 90, 80, 28.0)
+        self.assertEqual(log.windows("CAR")["all_time"], 10.0)
+        drive(3_000, 200.0, 80, 60, 28.2)
+        self.assertEqual(log.windows("CAR")["trip"], 20.0)
+        self.assertEqual(log.windows("CAR")["all_time"], 15.0)
+        log.observe("CAR", {
+            "t": 5_000, "engine_on": False, "charging": True, "odometer_km": 239.4,
+            "battery_pct": 70, "latitude": -25.1, "longitude": 28.3,
+        })
+        log.observe("CAR", {
+            "t": 6_000, "engine_on": False, "charging": False, "odometer_km": 239.4,
+            "battery_pct": 90, "latitude": -25.1, "longitude": 28.3,
+        })
+        self.assertEqual(log.windows("CAR")["trip"], 20.0)
+        self.assertEqual(log.windows("CAR")["all_time"], 15.0)
+        self.assertIsNone(log.windows("CAR")["since_charge"])
+        drive(7_000, 300.0, 90, 80, 28.4)
+        after = log.windows("CAR")
+        self.assertEqual(after["trip"], 10.0)
+        self.assertEqual(after["since_charge"], 10.0)
+        self.assertEqual(after["all_time"], 13.33)
+        log.reset("CAR", 8_000)
+        self.assertIsNone(log.windows("CAR")["since_reset"])
+        drive(9_000, 400.0, 80, 60, 28.6)
+        cleared = log.windows("CAR")
+        self.assertEqual(cleared["since_reset"], 20.0)
+        self.assertEqual(cleared["all_time"], 15.0)
+        self.assertEqual(cleared["since_charge"], 15.0)
+
+    def test_the_consumption_record_outlives_the_route_list(self):
+        import os
+        import tempfile
+
+        import custom_components.geely.trips as trips_mod
+        from custom_components.geely.trips import TripLog
+
+        folder = tempfile.mkdtemp()
+        log = TripLog(os.path.join(folder, "trips.json"))
+        previous = trips_mod._MAX_TRIPS
+        trips_mod._MAX_TRIPS = 1
+        try:
+            for index, start_t in enumerate((1_000, 3_000)):
+                log.observe("CAR", {
+                    "t": start_t, "engine_on": True, "odometer_km": 100.0 + index,
+                    "battery_pct": 90, "latitude": -25.0, "longitude": 28.0 + index,
+                })
+                log.observe("CAR", {
+                    "t": start_t + 1000, "engine_on": False,
+                    "odometer_km": 139.4 + index, "battery_pct": 80,
+                    "latitude": -25.1, "longitude": 28.1 + index,
+                })
+        finally:
+            trips_mod._MAX_TRIPS = previous
+        self.assertEqual(log.summary("CAR")["saved"], 1)
+        self.assertEqual(log.windows("CAR")["all_time_drives"], 2)
+
+
+class Commands(unittest.TestCase):
+    def _e2(self):
+        from custom_components.geely.cloud.capabilities import controls
+
+        def row(function_id, **extra):
+            item = {"functionId": function_id, "valueEnable": True}
+            item.update(extra)
+            return item
+
+        return controls([
+            row("remote_lock_unlock", valueEnum="door,Front_trunk"),
+            row("remote_trunk_unlock"),
+            row("remote_air_condition_switch", valueRange="15.5|28.5"),
+            row("remote_window_open"),
+            row("remote_window_close"),
+            row("honk_flash"),
+            row("remote_appointment_charging", paramsJson=[
+                {"nameKey": "remote_charge_1_chargestarttime", "config": "1"},
+            ]),
+            row("remote_charge_1"),
+        ])
+
+    def test_an_e2_gets_its_own_commands_and_no_charge_switch(self):
+        from custom_components.geely.cloud.commands import action_body, schedule_body
+
+        caps = self._e2()
+        self.assertFalse(caps["charge_switch"])
+        self.assertEqual(caps["boot"], "rtu")
+        self.assertEqual(caps["climate"], "rce")
+        self.assertEqual(caps["windows"], "rws")
+        self.assertEqual(caps["schedule"], "slot_2")
+        self.assertTrue(caps["frunk"])
+        self.assertEqual((caps["temp_min"], caps["temp_max"]), (16.0, 28.0))
+        locked = action_body("lock", "user", caps, now_ms=1)
+        self.assertEqual(locked["serviceId"], "RDL_2")
+        self.assertEqual(locked["serviceParameters"], [{"key": "door", "value": "all"}])
+        boot = action_body("boot", "user", caps, now_ms=1)
+        self.assertEqual(boot["serviceId"], "RTU")
+        air = action_body("ac_on", "user", caps, temperature=22, now_ms=1)
+        self.assertEqual(air["serviceId"], "RCE")
+        self.assertEqual(air["serviceParameters"], [{"key": "rce", "value": "22"}])
+        self.assertEqual(air["operationScheduling"]["duration"], 60)
+        windows = action_body("windows_close", "user", caps, now_ms=1)
+        self.assertEqual(windows["serviceParameters"], [{"key": "rws", "value": "all"}])
+        saved = {"scheduleList": [{
+            "startTime": "23:00", "endtime": "07:00", "day": "1,2,3,4,5",
+        }]}
+        body = schedule_body("slot_2", "start", saved, "VIN", now_ms=1)
+        self.assertEqual(body["bizType"], "2")
+        self.assertEqual(body["scheduleList"][0]["duration"], "08:00")
+        self.assertEqual(body["scheduleList"][0]["startTime"], "23:00")
+
+    def test_a_schedule_without_a_window_is_not_sent(self):
+        from custom_components.geely.cloud.commands import CommandError, schedule_body
+
+        with self.assertRaises(CommandError):
+            schedule_body("slot_2", "start", {}, "VIN")
+
+    def test_a_newer_car_uses_the_other_command_set(self):
+        from custom_components.geely.cloud.capabilities import controls
+        from custom_components.geely.cloud.commands import action_body
+
+        def row(function_id):
+            return {"functionId": function_id, "valueEnable": True}
+
+        caps = controls([
+            row("remote_control_lock_2"),
+            row("remote_control_unlock_2"),
+            row("remote_climate_control_2"),
+            row("remote_control_window_2"),
+            row("remote_charge_2"),
+            row("apt_charging_single_cycle_G2"),
+        ])
+        self.assertTrue(caps["charge_switch"])
+        self.assertEqual(caps["climate"], "rce_2")
+        self.assertEqual(caps["windows"], "rws_2")
+        self.assertEqual(caps["schedule"], "slot_6")
+        started = action_body("charge_start", "user", caps, now_ms=1)
+        self.assertEqual(started["serviceId"], "RCS")
+        self.assertEqual(started["command"], "start")
 
 
 class AllowList(unittest.TestCase):
@@ -220,8 +383,10 @@ class AllowList(unittest.TestCase):
         self.assertEqual(len(puts), 1)
         self.assertIn("telematics", puts[0][3])
         blob = " ".join(" ".join(row) for row in ALLOWED)
-        for banned in ("charge-server", "serviceId", "operationScheduling"):
+        for banned in ("serviceId", "operationScheduling"):
             self.assertNotIn(banned, blob)
+        schedule = [row for row in ALLOWED if "charge-server" in row[3]]
+        self.assertEqual([row[1] for row in schedule], ["GET", "POST"])
 
 
 if __name__ == "__main__":

@@ -14,10 +14,12 @@ from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryAuthFailed
+from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
+from .cloud.capabilities import controls
 from .cloud.client import GeelyClient, GeelyError, VehicleLink
+from .cloud.commands import CommandError, action_body, schedule_body
 from .cloud.regions import RegionUnavailable
 from .cloud.transport import GuardedTransport, TlsTransport
 from .const import (
@@ -101,13 +103,17 @@ class GeelyCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             parsed["state"] = keep(state)
             parsed["reservation"] = keep(reservation)
             parsed["catalogue"] = keep(self._catalogues.get(vin, []))
+            slot = controls(catalogue).get("schedule")
+            biz = {"slot_2": "2", "slot_6": "6"}.get(slot or "")
+            if biz:
+                try:
+                    parsed["schedule"] = self._client.read_charge_schedule(account, link, biz)
+                except GeelyError as err:
+                    if err.kind == "auth":
+                        raise ConfigEntryAuthFailed("Sign-in expired") from None
+                    parsed["schedule"] = None
             found[vin] = parsed
             self._remember_trip(vin, parsed, raw)
-            if parsed.get("trip_consumption_kwh_100") is None:
-                rate = self.trips.kwh_per_100(vin)
-                if rate is not None:
-                    parsed["trip_consumption_kwh_100"] = rate
-                    parsed["trip_consumption_source"] = "estimated"
             if parsed.get("engine_on") or parsed.get("charging"):
                 moving = True
         parked = int(self.entry.options.get(
@@ -140,6 +146,74 @@ class GeelyCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         time.sleep(WAKE_SETTLE_SECONDS)
         return self._client.read_status(account, link)
 
+    def _write_consumption(self, parsed: dict, figures: dict) -> None:
+        """Copy the four saved-drive figures onto the entity values."""
+        parsed["trip_consumption_kwh_100"] = figures["trip"]
+        parsed["trip_consumption_source"] = None if figures["trip"] is None else "estimated"
+        parsed["trip_km"] = figures["trip_km"]
+        parsed["trip_drives"] = figures["trip_drives"]
+        parsed["since_charge_kwh_100"] = figures["since_charge"]
+        parsed["since_charge_source"] = None if figures["since_charge"] is None else "estimated"
+        parsed["since_charge_km"] = figures["since_charge_km"]
+        parsed["since_charge_drives"] = figures["since_charge_drives"]
+        parsed["consumption_kwh_100"] = figures["all_time"]
+        parsed["consumption_source"] = None if figures["all_time"] is None else "estimated"
+        parsed["all_time_km"] = figures["all_time_km"]
+        parsed["all_time_drives"] = figures["all_time_drives"]
+        parsed["since_reset_kwh_100"] = figures["since_reset"]
+        parsed["since_reset_source"] = None if figures["since_reset"] is None else "estimated"
+        parsed["since_reset_km"] = figures["since_reset_km"]
+        parsed["since_reset_drives"] = figures["since_reset_drives"]
+
+    async def async_reset_consumption(self, vin: str) -> None:
+        """Start the since-reset window. The saved drives stay."""
+        def _do() -> dict:
+            self.trips.reset(vin, time.time())
+            return self.trips.windows(vin)
+
+        figures = await self.hass.async_add_executor_job(_do)
+        current = dict(self.data or {})
+        car = dict(current.get(vin) or {})
+        self._write_consumption(car, figures)
+        current[vin] = car
+        self.async_set_updated_data(current)
+
+    def controls_for(self, vin: str) -> dict:
+        """The commands this car's catalogue allows."""
+        return controls(self._catalogues.get(vin))
+
+    def _saved(self, vin: str) -> dict:
+        for saved in self.entry.data.get(CONF_VEHICLES, []):
+            if str(saved.get("vin")) == vin:
+                return saved
+        raise CommandError("That car is not on this account")
+
+    def _send_command(self, vin: str, action: str, options: dict) -> None:
+        saved = self._saved(vin)
+        account = account_from_data(dict(self.entry.data))
+        link = self._link_for(saved)
+        caps = self.controls_for(vin)
+        if action in ("schedule_on", "schedule_off"):
+            stored = ((self.data or {}).get(vin) or {}).get("schedule")
+            command = "start" if action == "schedule_on" else "stop"
+            body = schedule_body(caps.get("schedule"), command, stored, link.vin)
+            self._client.set_charge_schedule(account, link, body)
+            return
+        body = action_body(action, account.user_id, caps, **options)
+        self._client.send_telematics(account, link, body)
+
+    async def async_command(self, vin: str, action: str, **options: Any) -> None:
+        """Send one app command, then read the car again."""
+        try:
+            await self.hass.async_add_executor_job(self._send_command, vin, action, options)
+        except CommandError as err:
+            raise HomeAssistantError(str(err)) from None
+        except GeelyError as err:
+            if err.kind == "auth":
+                raise ConfigEntryAuthFailed("Sign-in expired") from None
+            raise HomeAssistantError("Geely did not accept the command") from None
+        await self.async_request_refresh()
+
     async def async_fetch(self, vin: str) -> None:
         """Wake the car and read now, even if an automatic wake just happened."""
         self._force.add(vin)
@@ -170,9 +244,14 @@ class GeelyCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 "longitude": parsed.get("longitude"),
                 "altitude_m": parsed.get("altitude_m"),
                 "battery_pct": parsed.get("battery_pct"),
+                "charging": parsed.get("charging") if isinstance(parsed.get("charging"), bool) else None,
             })
         except Exception as err:
             _LOGGER.debug("trip record failed: %s", type(err).__name__)
+        try:
+            self._write_consumption(parsed, self.trips.windows(vin))
+        except Exception as err:
+            _LOGGER.debug("consumption record failed: %s", type(err).__name__)
 
     async def _async_update_data(self) -> dict[str, dict[str, Any]]:
         try:

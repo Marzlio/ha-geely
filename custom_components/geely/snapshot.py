@@ -142,43 +142,20 @@ def reported_days(days: Any, catalogue: Any) -> Any:
     return days
 
 
-def _from_range(data: dict) -> float | None:
-    """kWh/100 km implied by the energy left and the range the car is showing."""
-    percent = _num(data, (*_EV, "chargeLevel"))
-    distance = _num(data, (*_EV, "distanceToEmptyOnBatteryOnly"))
-    if percent is None or distance is None or percent < 10 or distance <= 0:
-        return None
-    per_100 = (percent / 100.0 * PACK_KWH) / distance * 100.0
-    if not 4 <= per_100 <= 60:
-        return None
-    return round(per_100, 2)
-
-
 def consumption(data: Any) -> dict[str, Any]:
-    """The two consumption figures, measured when the car sends them.
+    """The consumption figures the car itself sent. Empty when it sent none.
 
-    Average falls back to the range estimate. Trip stays empty here: a trip
-    needs a drive, and that figure is filled in from the recorded battery drop.
+    A live battery and range are not a consumption reading: both move while
+    the car is charging. The trip log fills these in from finished drives.
     """
     payload = data if isinstance(data, dict) else {}
     average = readings._per_100(payload, "averPowerConsumption")
     trip = readings._per_100(payload, "averTraPowerConsumption")
-    source = trip_source = None
-    if average is not None:
-        average = round(average, 2)
-        source = "measured"
-    else:
-        average = _from_range(payload)
-        if average is not None:
-            source = "estimated"
-    if trip is not None:
-        trip = round(trip, 2)
-        trip_source = "measured"
     return {
-        "consumption_kwh_100": average,
-        "consumption_source": source,
-        "trip_consumption_kwh_100": trip,
-        "trip_consumption_source": trip_source,
+        "consumption_kwh_100": None if average is None else round(average, 2),
+        "consumption_source": None if average is None else "measured",
+        "trip_consumption_kwh_100": None if trip is None else round(trip, 2),
+        "trip_consumption_source": None if trip is None else "measured",
     }
 
 
