@@ -111,12 +111,12 @@ def report_age_seconds(data: Any, now: float) -> float | None:
 
 
 def fresh_upload_due(age: float | None, since_wake: float, *,
-                     forced: bool = False) -> bool:
+                     forced: bool = False, gap: float = WAKE_GAP_SECONDS) -> bool:
     """Whether to ask the car to upload. A manual fetch always does.
     An automatic one never runs twice inside the gap."""
     if forced:
         return True
-    if since_wake < WAKE_GAP_SECONDS:
+    if since_wake < gap:
         return False
     if age is None:
         return True
@@ -228,10 +228,12 @@ def parse_status(data: Any) -> dict[str, Any]:
             altitude = readings._number(position.get("altitude"))
         trusted = _flag(position.get("posCanBeTrusted"))
     engine_on = readings._engine_running(data)
+    # A parked car reports an invalid speed. The number is not missing: it is stopped.
+    shown_speed = 0.0 if engine_on is False else (speed if speed_ok else None)
     return {
         "battery_pct": _num(data, (*_EV, "chargeLevel")),
         "range_km": _num(data, (*_EV, "distanceToEmptyOnBatteryOnly")),
-        "speed_kmh": speed if speed_ok else None,
+        "speed_kmh": shown_speed,
         "speed_reported": speed,
         "speed_valid": speed_ok,
         "avg_speed_kmh": _num(data, (*_RUN, "avgSpeed")),

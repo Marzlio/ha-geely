@@ -26,9 +26,11 @@ from .const import (
     CONF_ACTIVE_SECONDS,
     CONF_PARKED_SECONDS,
     CONF_VEHICLES,
+    CONF_WAKE_SECONDS,
     DEFAULT_ACTIVE_SECONDS,
     DEFAULT_PARKED_SECONDS,
     DOMAIN,
+    WAKE_GAP_SECONDS,
     WAKE_SETTLE_SECONDS,
 )
 from .session import account_from_data, link_from_saved
@@ -44,6 +46,66 @@ from .snapshot import (
 from .trips import TripLog
 
 _LOGGER = logging.getLogger(__name__)
+_LOG_LEVELS = {"info": logging.INFO, "warning": logging.WARNING, "error": logging.ERROR}
+_COMMANDS = {
+    "lock": "Lock doors",
+    "unlock": "Unlock doors",
+    "boot": "Release boot",
+    "frunk": "Release front trunk",
+    "find": "Find car",
+    "lights": "Flash lights",
+    "ac_on": "Air conditioning on",
+    "ac_off": "Air conditioning off",
+    "windows_open": "Open windows",
+    "windows_close": "Close windows",
+    "windows_vent": "Vent windows",
+    "charge_start": "Start charging",
+    "charge_stop": "Stop charging",
+    "schedule_on": "Scheduled charging on",
+    "schedule_off": "Scheduled charging off",
+    "fetch": "Fetch status",
+    "reset_consumption": "Reset consumption",
+}
+
+
+def _percent_at(path: str, entity_id: str, when: float) -> float | None:
+    """The battery percent recorded at or just before a moment."""
+    import sqlite3
+
+    try:
+        conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5)
+    except sqlite3.Error:
+        return None
+    try:
+        meta = conn.execute(
+            "SELECT metadata_id FROM states_meta WHERE entity_id = ?",
+            (entity_id,),
+        ).fetchone()
+        if not meta:
+            return None
+        row = conn.execute(
+            """
+            SELECT state FROM states
+            WHERE metadata_id = ? AND last_updated_ts <= ?
+              AND state NOT IN ('unknown', 'unavailable', 'none', '')
+            ORDER BY last_updated_ts DESC
+            LIMIT 1
+            """,
+            (meta[0], when),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    if not row:
+        return None
+    try:
+        percent = float(row[0])
+    except (TypeError, ValueError):
+        return None
+    if not 0 <= percent <= 100:
+        return None
+    return percent
 
 
 class GeelyCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
@@ -58,7 +120,11 @@ class GeelyCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         # a new Geely session every poll, and Geely allows only one.
         self._links: dict[str, VehicleLink] = {}
         self._woke_at: dict[str, float] = {}
+        self._woke_wall: dict[str, float] = {}
         self._force: set[str] = set()
+        self._battery_ids: dict[str, str] = {}
+        self._command_log: list[dict[str, str]] = []
+        self._pending: list[tuple[str, str]] = []
         active = int(entry.options.get(CONF_ACTIVE_SECONDS, DEFAULT_ACTIVE_SECONDS))
         super().__init__(
             hass,
@@ -66,6 +132,7 @@ class GeelyCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             name=DOMAIN,
             update_interval=timedelta(seconds=active),
         )
+        self._load_command_log()
 
     def _poll(self) -> dict[str, dict[str, Any]]:
         account = account_from_data(dict(self.entry.data))
@@ -103,6 +170,8 @@ class GeelyCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             parsed["state"] = keep(state)
             parsed["reservation"] = keep(reservation)
             parsed["catalogue"] = keep(self._catalogues.get(vin, []))
+            parsed["read_at"] = time.time()
+            parsed["woke_at"] = self._woke_wall.get(vin)
             slot = controls(catalogue).get("schedule")
             biz = {"slot_2": "2", "slot_6": "6"}.get(slot or "")
             if biz:
@@ -130,8 +199,9 @@ class GeelyCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._force.discard(vin)
         since = (time.monotonic() - self._woke_at[vin]
                  if vin in self._woke_at else 10**9)
+        gap = int(self.entry.options.get(CONF_WAKE_SECONDS, WAKE_GAP_SECONDS))
         if not fresh_upload_due(
-                report_age_seconds(raw, time.time()), since, forced=forced):
+                report_age_seconds(raw, time.time()), since, forced=forced, gap=gap):
             return raw
         try:
             self._client.request_upload(account, link)
@@ -140,11 +210,17 @@ class GeelyCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 raise
             _LOGGER.warning(
                 "status refresh was refused (result %s)", err.code or "unknown")
-            self._woke_at[vin] = time.monotonic()
+            self._pending.append(("warning", "The car refused a status refresh"))
+            self._remember_wake(vin)
             return raw
-        self._woke_at[vin] = time.monotonic()
+        self._remember_wake(vin)
         time.sleep(WAKE_SETTLE_SECONDS)
         return self._client.read_status(account, link)
+
+    def _remember_wake(self, vin: str) -> None:
+        """The gap uses a monotonic clock. The dashboard needs the wall time."""
+        self._woke_at[vin] = time.monotonic()
+        self._woke_wall[vin] = time.time()
 
     def _write_consumption(self, parsed: dict, figures: dict) -> None:
         """Copy the four saved-drive figures onto the entity values."""
@@ -165,7 +241,7 @@ class GeelyCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         parsed["since_reset_km"] = figures["since_reset_km"]
         parsed["since_reset_drives"] = figures["since_reset_drives"]
 
-    async def async_reset_consumption(self, vin: str) -> None:
+    async def async_reset_consumption(self, vin: str, *, source: str = "Home Assistant") -> str:
         """Start the since-reset window. The saved drives stay."""
         def _do() -> dict:
             self.trips.reset(vin, time.time())
@@ -177,6 +253,9 @@ class GeelyCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._write_consumption(car, figures)
         current[vin] = car
         self.async_set_updated_data(current)
+        line = f"{source}: sent {_COMMANDS['reset_consumption']}"
+        await self._record("info", line)
+        return line
 
     def controls_for(self, vin: str) -> dict:
         """The commands this car's catalogue allows."""
@@ -188,7 +267,7 @@ class GeelyCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 return saved
         raise CommandError("That car is not on this account")
 
-    def _send_command(self, vin: str, action: str, options: dict) -> None:
+    def _send_command(self, vin: str, action: str, options: dict) -> str:
         saved = self._saved(vin)
         account = account_from_data(dict(self.entry.data))
         link = self._link_for(saved)
@@ -197,27 +276,46 @@ class GeelyCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             stored = ((self.data or {}).get(vin) or {}).get("schedule")
             command = "start" if action == "schedule_on" else "stop"
             body = schedule_body(caps.get("schedule"), command, stored, link.vin)
-            self._client.set_charge_schedule(account, link, body)
-            return
+            return self._client.set_charge_schedule(account, link, body)
         body = action_body(action, account.user_id, caps, **options)
-        self._client.send_telematics(account, link, body)
+        return self._client.send_telematics(account, link, body)
 
-    async def async_command(self, vin: str, action: str, **options: Any) -> None:
+    async def async_command(self, vin: str, action: str, *,
+                            source: str = "Home Assistant", **options: Any) -> str:
         """Send one app command, then read the car again."""
+        name = _COMMANDS.get(action, action)
+        if action in ("ac_on", "ac_off") and options.get("temperature") is None:
+            options["temperature"] = self.controls_for(vin).get("temp_min") or 16
         try:
-            await self.hass.async_add_executor_job(self._send_command, vin, action, options)
+            summary = await self.hass.async_add_executor_job(
+                self._send_command, vin, action, options)
         except CommandError as err:
-            raise HomeAssistantError(str(err)) from None
+            line = f"{source}: {name} was not sent. {err}"
+            await self._record("warning", line)
+            raise HomeAssistantError(line) from None
         except GeelyError as err:
             if err.kind == "auth":
+                line = f"{source}: {name} was not sent. Sign-in expired"
+                await self._record("error", line)
                 raise ConfigEntryAuthFailed("Sign-in expired") from None
-            raise HomeAssistantError("Geely did not accept the command") from None
+            detail = f"code {err.code}" if err.code else "no code"
+            line = f"{source}: {name} was refused. {detail}"
+            await self._record("error", line)
+            raise HomeAssistantError(line) from None
+        line = f"{source}: sent {name}. {summary}"
+        if action == "ac_on" and options.get("temperature") is not None:
+            line = f"{source}: sent {name} at {float(options['temperature']):g}°C. {summary}"
+        await self._record("info", line)
         await self.async_request_refresh()
+        return line
 
-    async def async_fetch(self, vin: str) -> None:
+    async def async_fetch(self, vin: str, *, source: str = "Home Assistant") -> str:
         """Wake the car and read now, even if an automatic wake just happened."""
         self._force.add(vin)
         await self.async_request_refresh()
+        line = f"{source}: sent {_COMMANDS['fetch']}"
+        await self._record("info", line)
+        return line
 
     def _link_for(self, saved: dict) -> VehicleLink:
         """The same open channel across polls, so the read token is reused."""
@@ -228,7 +326,34 @@ class GeelyCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             self._links[vin] = link
         return link
 
+    def _fill_last_trip(self, vin: str) -> None:
+        """The battery percent is not stored on drives recorded before it was kept."""
+        window = self.trips.charge_window(vin)
+        if window is None:
+            return
+        entity_id = self._battery_entity(vin)
+        if not entity_id:
+            return
+        start = _percent_at(self.hass.config.path("home-assistant_v2.db"), entity_id, window["started"])
+        end = _percent_at(self.hass.config.path("home-assistant_v2.db"), entity_id, window["ended"])
+        if start is None or end is None:
+            return
+        self.trips.remember_charge(vin, window["id"], start, end)
+
+    def _battery_entity(self, vin: str) -> str | None:
+        found = self._battery_ids.get(vin)
+        if found:
+            return found
+        from homeassistant.helpers import entity_registry as er
+
+        entity_id = er.async_get(self.hass).async_get_entity_id(
+            "sensor", DOMAIN, f"{vin}_battery_pct")
+        if entity_id:
+            self._battery_ids[vin] = entity_id
+        return entity_id
+
     def _remember_trip(self, vin: str, parsed: dict, raw: Any) -> None:
+        self._fill_last_trip(vin)
         when = time.time()
         if isinstance(raw, dict):
             vehicle = raw.get("vehicleStatus")
@@ -255,9 +380,69 @@ class GeelyCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
 
     async def _async_update_data(self) -> dict[str, dict[str, Any]]:
         try:
-            return await self.hass.async_add_executor_job(self._poll)
+            result = await self.hass.async_add_executor_job(self._poll)
         except (ConfigEntryAuthFailed, UpdateFailed):
+            await self._drain_pending()
             raise
         except Exception as err:
             _LOGGER.debug("status read failed: %s", type(err).__name__)
+            await self._drain_pending()
             raise UpdateFailed(type(err).__name__) from None
+        await self._drain_pending()
+        return result
+
+    def command_log(self) -> list[dict[str, str]]:
+        """Recent commands, warnings, and errors. Newest last."""
+        return list(self._command_log)
+
+    def _load_command_log(self) -> None:
+        import json
+
+        path = self.hass.config.path("geely_command_log.json")
+        try:
+            with open(path, encoding="utf-8") as handle:
+                rows = json.load(handle)
+        except (OSError, ValueError):
+            return
+        if isinstance(rows, list):
+            self._command_log = [
+                row for row in rows
+                if isinstance(row, dict) and "message" in row
+            ][-80:]
+
+    async def _drain_pending(self) -> None:
+        pending = self._pending
+        self._pending = []
+        for level, message in pending:
+            await self._record(level, message)
+
+    async def _record(self, level: str, message: str) -> None:
+        """Keep one line, and write it where the logbook and the file can show it."""
+        from datetime import datetime
+        from zoneinfo import ZoneInfo
+
+        _LOGGER.log(_LOG_LEVELS.get(level, logging.INFO), "%s", message)
+        zone = self.hass.config.time_zone or "Africa/Johannesburg"
+        self._command_log.append({
+            "t": datetime.now(ZoneInfo(zone)).strftime("%d %b %H:%M"),
+            "level": level,
+            "message": message,
+        })
+        del self._command_log[:-80]
+        await self.hass.async_add_executor_job(self._write_command_log)
+        if self.hass.services.has_service("logbook", "log"):
+            await self.hass.services.async_call(
+                "logbook", "log",
+                {"name": "Geely", "message": message},
+                blocking=False,
+            )
+
+    def _write_command_log(self) -> None:
+        import json
+        import os
+
+        path = self.hass.config.path("geely_command_log.json")
+        temporary = path + ".tmp"
+        with open(temporary, "w", encoding="utf-8") as handle:
+            json.dump(self._command_log, handle)
+        os.replace(temporary, path)

@@ -239,6 +239,46 @@ def _code_of(reply: dict) -> str | None:
     return None if code is None else str(code)
 
 
+def _phrase(value: Any) -> str | None:
+    """A short status sentence. Tokens, session ids, and the VIN are left out."""
+    if not isinstance(value, str):
+        return None
+    text = " ".join(value.split())
+    if not text or len(text) > 80:
+        return None
+    if re.fullmatch(r"[A-Za-z0-9_-]{12,}", text):
+        return None
+    if _VIN_RE.search(text):
+        return None
+    if not re.fullmatch(r"[\w .,:'()/_-]{1,80}", text):
+        return None
+    return text
+
+
+def command_reply(reply: dict) -> str:
+    """The part of a command answer that is safe to show to the owner."""
+    parts: list[str] = []
+    code = _safe_code(_code_of(reply))
+    if code:
+        parts.append(f"code {code}")
+    sources: list[dict] = [reply]
+    data = reply.get("data")
+    if isinstance(data, dict):
+        sources.append(data)
+    for source in sources:
+        for key in ("message", "msg", "hint", "result", "description",
+                    "operationResult", "status"):
+            phrase = _phrase(source.get(key))
+            if phrase and phrase.lower() not in {part.lower() for part in parts}:
+                parts.append(phrase)
+                break
+    if isinstance(data, str):
+        phrase = _phrase(data)
+        if phrase and phrase.lower() not in {part.lower() for part in parts}:
+            parts.append(phrase)
+    return ", ".join(parts) if parts else "Geely replied"
+
+
 # ---------- the client ----------
 
 class GeelyClient:
@@ -596,7 +636,7 @@ class GeelyClient:
     def _read(self, account: Account, link: VehicleLink, target: str) -> dict:
         return self._signed(account, link, "GET", target, b"")
 
-    def request_upload(self, account: Account, link: VehicleLink) -> None:
+    def request_upload(self, account: Account, link: VehicleLink) -> str:
         """Ask the car to upload a fresh status. This is the call the Geely
         app sends when its map is opened. It wakes the car."""
         body = json.dumps({
@@ -617,8 +657,9 @@ class GeelyClient:
         code = _code_of(reply)
         if code is not None and code not in _STATUS_OK_CODES:
             raise GeelyError("upstream", code)
+        return command_reply(reply)
 
-    def send_telematics(self, account: Account, link: VehicleLink, body: dict) -> None:
+    def send_telematics(self, account: Account, link: VehicleLink, body: dict) -> str:
         """Send one command the app sends on the telematics path."""
         raw = json.dumps(body, separators=(",", ":")).encode()
         reply = self._signed(
@@ -627,6 +668,7 @@ class GeelyClient:
         code = _code_of(reply)
         if code is not None and code not in _STATUS_OK_CODES:
             raise GeelyError("upstream", code)
+        return command_reply(reply)
 
     def read_charge_schedule(self, account: Account, link: VehicleLink,
                              biz: str) -> dict | None:
@@ -646,7 +688,7 @@ class GeelyClient:
         data = reply.get("data")
         return data if isinstance(data, dict) else None
 
-    def set_charge_schedule(self, account: Account, link: VehicleLink, body: dict) -> None:
+    def set_charge_schedule(self, account: Account, link: VehicleLink, body: dict) -> str:
         """Turn the saved charging window on or off."""
         raw = json.dumps(body, separators=(",", ":")).encode()
         reply = self._signed(
@@ -655,6 +697,7 @@ class GeelyClient:
         code = _code_of(reply)
         if code is not None and code not in _STATUS_OK_CODES:
             raise GeelyError("upstream", code)
+        return command_reply(reply)
 
     # -- the reads --
 

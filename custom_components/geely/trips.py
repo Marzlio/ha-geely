@@ -262,6 +262,43 @@ class TripLog:
             book["reset_at"] = when
             self._save()
 
+    def charge_window(self, vin: str) -> dict | None:
+        """The newest saved drive that still has no battery readings."""
+        with self._lock:
+            book = self._ready().get(vin) or {}
+            saved = book.get("trips") or []
+            if not saved:
+                return None
+            trip = saved[-1]
+            if _num(trip.get("start_pct")) is not None and _num(trip.get("end_pct")) is not None:
+                return None
+            started = _num(trip.get("started"))
+            ended = _num(trip.get("ended"))
+            if started is None or ended is None or not trip.get("id"):
+                return None
+            return {"id": trip["id"], "started": started, "ended": ended}
+
+    def remember_charge(self, vin: str, trip_id: str, start_pct: float, end_pct: float) -> None:
+        """Keep the battery at the start and end of one saved drive."""
+        with self._lock:
+            book = self._ready().get(vin) or {}
+            _ensure(book)
+            for trip in book.get("trips") or []:
+                if trip.get("id") != trip_id:
+                    continue
+                trip["start_pct"] = start_pct
+                trip["end_pct"] = end_pct
+                row = _ledger_row(trip)
+                started = None if row is None else row.get("started")
+                already = any(
+                    isinstance(item, dict) and item.get("started") == started
+                    for item in book.get("ledger") or []
+                )
+                if row is not None and not already:
+                    book["ledger"].append(row)
+                self._save()
+                return
+
     def windows(self, vin: str) -> dict[str, Any]:
         """Trip, since charge, all time, and since reset.
 

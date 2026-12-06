@@ -8,7 +8,14 @@ from __future__ import annotations
 
 from .const import DOMAIN, PLATFORMS as _PLATFORM_NAMES
 
-__all__ = ["DOMAIN", "async_setup_entry", "async_unload_entry", "async_reload_entry"]
+__all__ = ["DOMAIN", "async_setup", "async_setup_entry", "async_unload_entry", "async_reload_entry"]
+
+
+async def async_setup(hass, config) -> bool:
+    from .login_service import async_setup_login_services
+
+    async_setup_login_services(hass)
+    return True
 
 
 async def async_setup_entry(hass, entry) -> bool:

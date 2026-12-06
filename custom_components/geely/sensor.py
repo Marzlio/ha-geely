@@ -134,6 +134,8 @@ class GeelyFullStatus(GeelyEntity, SensorEntity):
             "state": self.car.get("state") or {},
             "reservation": self.car.get("reservation") or {},
             "catalogue": self.car.get("catalogue") or [],
+            "read_at": self.car.get("read_at"),
+            "woke_at": self.car.get("woke_at"),
         }
 
 

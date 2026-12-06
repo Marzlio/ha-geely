@@ -16,6 +16,7 @@ CONF_VEHICLES = "vehicles"
 CONF_CODE = "code"
 CONF_ACTIVE_SECONDS = "active_seconds"
 CONF_PARKED_SECONDS = "parked_seconds"
+CONF_WAKE_SECONDS = "wake_seconds"
 
 DEFAULT_ACTIVE_SECONDS = 45
 DEFAULT_PARKED_SECONDS = 45

@@ -41,7 +41,7 @@ class GeelyClimate(GeelyEntity, ClimateEntity):
         self._attr_min_temp = float(caps.get("temp_min") or 16)
         self._attr_max_temp = float(caps.get("temp_max") or 28)
         self._attr_target_temperature_step = float(caps.get("temp_step") or 1)
-        self._target = 22.0
+        self._target = self._attr_min_temp
 
     @property
     def current_temperature(self) -> float | None:

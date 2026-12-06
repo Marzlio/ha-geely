@@ -9,19 +9,28 @@
           "country": "Country"
         }
       },
+      "sign_in": {
+        "title": "Geely sign-in",
+        "description": "{notice}Request a new code, or enter the one already in your email. A new request replaces the previous code, and a second request too soon can be refused.",
+        "menu_options": {
+          "request_code": "Request new code",
+          "code": "Enter code"
+        }
+      },
       "code": {
         "title": "Email code",
-        "description": "Enter the code from the email. Request it only once. A second request too soon is refused and the first code stops working.",
+        "description": "{notice}Enter the code from the email.",
         "data": {
           "code": "One-time code"
         }
       },
       "init": {
         "title": "How often to read the car",
-        "description": "While the engine is on or the car is charging, and while it is parked. A quiet car is asked to upload at most once every 10 minutes.",
+        "description": "While the engine is on or the car is charging, and while it is parked. A quiet car is asked to upload no more often than the wake interval.",
         "data": {
           "active_seconds": "Seconds between reads while driving or charging",
-          "parked_seconds": "Seconds between reads while parked"
+          "parked_seconds": "Seconds between reads while parked",
+          "wake_seconds": "Seconds between automatic wakes"
         }
       }
     },

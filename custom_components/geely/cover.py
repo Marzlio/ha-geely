@@ -35,6 +35,11 @@ class GeelyWindows(GeelyEntity, CoverEntity):
     def __init__(self, coordinator: GeelyCoordinator, vin: str) -> None:
         super().__init__(coordinator, vin, "windows", "Windows")
 
+    @property
+    def is_closed(self) -> bool | None:
+        """The car does not report whether the windows are shut."""
+        return None
+
     async def async_open_cover(self, **kwargs) -> None:
         await self.coordinator.async_command(self._vin, "windows_open")
 

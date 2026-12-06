@@ -1,0 +1,49 @@
+request_login_code:
+  name: Request login code
+  description: Email a Geely sign-in code when the account is signed out.
+
+submit_login_code:
+  name: Submit login code
+  description: Submit the emailed Geely sign-in code.
+  fields:
+    code:
+      name: Code
+      description: The digits from the email.
+      required: true
+      selector:
+        text:
+
+login_status:
+  name: Login status
+  description: Report whether the Geely account is signed in.
+
+send_command:
+  name: Send command
+  description: Send one car command and record it in the command log.
+  fields:
+    action:
+      name: Action
+      description: The command name, such as find, lock, or windows_vent.
+      required: true
+      example: find
+      selector:
+        text:
+    who:
+      name: Who
+      description: The person or place the command came from. Shown in the log.
+      example: Mario
+      selector:
+        text:
+    temperature:
+      name: Temperature
+      description: Cabin target in degrees. Left out, air conditioning uses the car's lowest temperature.
+      selector:
+        number:
+          min: 16
+          max: 32
+          step: 0.5
+          mode: box
+
+command_log:
+  name: Command log
+  description: The latest commands, warnings, and errors.
