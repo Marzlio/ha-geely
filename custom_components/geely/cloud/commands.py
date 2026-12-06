@@ -14,6 +14,40 @@ class CommandError(Exception):
     """The command cannot be sent. The message names no account and no car."""
 
 
+# The gateway answers 8070 while the previous command is still running.
+# The new one is dropped, not queued. The app waits; these are that wait.
+BUSY_CODE = "8070"
+COMMAND_GAP_SECONDS = 12
+BUSY_RETRIES = (8, 8, 8)
+
+
+def still_busy(code: Any) -> bool:
+    return str(code) == BUSY_CODE
+
+
+def deliver(send, *, quiet_until: float, now, sleep,
+            note=lambda text: None) -> tuple[Any, float]:
+    """Send one command after the previous one has had time to finish.
+
+    `send` returns a result, or the string "busy" when the car still has the
+    last command. Any other exception is left to the caller. A command the
+    car is still too busy to take is tried again, then given up. Each wait
+    is told to `note`, so the command log can show what actually happened.
+    """
+    remain = quiet_until - now()
+    if remain > 0:
+        note(f"waited {remain:.0f} s for the previous command to finish")
+        sleep(remain)
+    for delay in (0, *BUSY_RETRIES):
+        if delay:
+            note(f"the car was still busy (code {BUSY_CODE}), trying again in {delay} s")
+            sleep(delay)
+        outcome = send()
+        if outcome != "busy":
+            return outcome, now() + COMMAND_GAP_SECONDS
+    return "busy", quiet_until
+
+
 def _stamp(now_ms: int | None) -> str:
     return str(int(time.time() * 1000) if now_ms is None else now_ms)
 

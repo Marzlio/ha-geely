@@ -377,6 +377,51 @@ class Commands(unittest.TestCase):
         self.assertEqual(started["command"], "start")
 
 
+class CommandPace(unittest.TestCase):
+    def test_a_busy_car_is_asked_again_then_left(self):
+        from custom_components.geely.cloud.commands import deliver
+
+        calls = {"n": 0}
+        slept: list[float] = []
+
+        def send():
+            calls["n"] += 1
+            return "busy" if calls["n"] < 3 else "accepted"
+
+        result, quiet = deliver(
+            send, quiet_until=0, now=lambda: 100.0, sleep=slept.append)
+        self.assertEqual(result, "accepted")
+        self.assertEqual(slept, [8, 8])
+        self.assertEqual(quiet, 112.0)
+
+    def test_the_next_command_waits_until_the_previous_one_can_finish(self):
+        from custom_components.geely.cloud.commands import deliver
+
+        slept: list[float] = []
+        result, quiet = deliver(
+            lambda: "ok", quiet_until=50, now=lambda: 40.0, sleep=slept.append)
+        self.assertEqual(result, "ok")
+        self.assertEqual(slept, [10.0])
+        self.assertEqual(quiet, 52.0)
+
+    def test_every_wait_is_written_down(self):
+        from custom_components.geely.cloud.commands import deliver
+
+        calls = {"n": 0}
+        notes: list[str] = []
+
+        def send():
+            calls["n"] += 1
+            return "busy" if calls["n"] < 2 else "accepted"
+
+        deliver(send, quiet_until=45, now=lambda: 40.0,
+                sleep=lambda _s: None, note=notes.append)
+        self.assertEqual(notes, [
+            "waited 5 s for the previous command to finish",
+            "the car was still busy (code 8070), trying again in 8 s",
+        ])
+
+
 class AllowList(unittest.TestCase):
     def test_the_only_wake_is_the_status_upload(self):
         puts = [row for row in ALLOWED if row[1] == "PUT"]

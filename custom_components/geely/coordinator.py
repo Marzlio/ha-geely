@@ -8,6 +8,7 @@ and it wakes the car. It is not sent on every poll.
 from __future__ import annotations
 
 import logging
+import threading
 import time
 from datetime import timedelta
 from typing import Any
@@ -15,11 +16,19 @@ from typing import Any
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ConfigEntryAuthFailed, HomeAssistantError
+from homeassistant.helpers.event import async_call_later
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
 from .cloud.capabilities import controls
 from .cloud.client import GeelyClient, GeelyError, VehicleLink
-from .cloud.commands import CommandError, action_body, schedule_body
+from .cloud.commands import (
+    BUSY_CODE,
+    CommandError,
+    action_body,
+    deliver,
+    schedule_body,
+    still_busy,
+)
 from .cloud.regions import RegionUnavailable
 from .cloud.transport import GuardedTransport, TlsTransport
 from .const import (
@@ -125,6 +134,8 @@ class GeelyCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         self._battery_ids: dict[str, str] = {}
         self._command_log: list[dict[str, str]] = []
         self._pending: list[tuple[str, str]] = []
+        self._command_gates: dict[str, threading.Lock] = {}
+        self._quiet_until: dict[str, float] = {}
         active = int(entry.options.get(CONF_ACTIVE_SECONDS, DEFAULT_ACTIVE_SECONDS))
         super().__init__(
             hass,
@@ -200,17 +211,23 @@ class GeelyCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         since = (time.monotonic() - self._woke_at[vin]
                  if vin in self._woke_at else 10**9)
         gap = int(self.entry.options.get(CONF_WAKE_SECONDS, WAKE_GAP_SECONDS))
+        if not forced and self._command_pending(vin):
+            return raw
         if not fresh_upload_due(
                 report_age_seconds(raw, time.time()), since, forced=forced, gap=gap):
             return raw
         try:
-            self._client.request_upload(account, link)
+            self._run_command(
+                vin, lambda: self._client.request_upload(account, link),
+                "Status refresh")
         except GeelyError as err:
             if err.kind == "auth":
                 raise
             _LOGGER.warning(
                 "status refresh was refused (result %s)", err.code or "unknown")
-            self._pending.append(("warning", "The car refused a status refresh"))
+            detail = f" (code {err.code})" if err.code else ""
+            self._pending.append(
+                ("warning", f"The car refused a status refresh{detail}"))
             self._remember_wake(vin)
             return raw
         self._remember_wake(vin)
@@ -267,18 +284,63 @@ class GeelyCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
                 return saved
         raise CommandError("That car is not on this account")
 
+    def _command_pending(self, vin: str) -> bool:
+        gate = self._command_gates.get(vin)
+        if gate is not None and gate.locked():
+            return True
+        return time.monotonic() < self._quiet_until.get(vin, 0)
+
+    def _run_command(self, vin: str, send, label: str = "Command") -> str:
+        """One command at a time. A busy car is asked again, not overwritten.
+
+        The waits and retries go into the command log, so a slow or stubborn
+        delivery can be read back later instead of guessed at.
+        """
+        gate = self._command_gates.setdefault(vin, threading.Lock())
+
+        def attempt():
+            try:
+                return send()
+            except GeelyError as err:
+                if still_busy(err.code):
+                    return "busy"
+                raise
+
+        with gate:
+            started = time.monotonic()
+            result, quiet = deliver(
+                attempt,
+                quiet_until=self._quiet_until.get(vin, 0),
+                now=time.monotonic,
+                sleep=time.sleep,
+                note=lambda text: self._pending.append(
+                    ("info", f"{label}: {text}")),
+            )
+            if result == "busy":
+                raise GeelyError("upstream", BUSY_CODE)
+            self._quiet_until[vin] = quiet
+            took = time.monotonic() - started
+            if took >= 3:
+                self._pending.append(
+                    ("info", f"{label}: delivered after {took:.0f} s"))
+            return result
+
     def _send_command(self, vin: str, action: str, options: dict) -> str:
         saved = self._saved(vin)
         account = account_from_data(dict(self.entry.data))
         link = self._link_for(saved)
         caps = self.controls_for(vin)
+        name = _COMMANDS.get(action, action)
         if action in ("schedule_on", "schedule_off"):
             stored = ((self.data or {}).get(vin) or {}).get("schedule")
             command = "start" if action == "schedule_on" else "stop"
             body = schedule_body(caps.get("schedule"), command, stored, link.vin)
-            return self._client.set_charge_schedule(account, link, body)
+            return self._run_command(
+                vin, lambda: self._client.set_charge_schedule(account, link, body),
+                name)
         body = action_body(action, account.user_id, caps, **options)
-        return self._client.send_telematics(account, link, body)
+        return self._run_command(
+            vin, lambda: self._client.send_telematics(account, link, body), name)
 
     async def async_command(self, vin: str, action: str, *,
                             source: str = "Home Assistant", **options: Any) -> str:
@@ -290,23 +352,38 @@ class GeelyCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
             summary = await self.hass.async_add_executor_job(
                 self._send_command, vin, action, options)
         except CommandError as err:
+            await self._drain_pending()
             line = f"{source}: {name} was not sent. {err}"
             await self._record("warning", line)
             raise HomeAssistantError(line) from None
         except GeelyError as err:
+            await self._drain_pending()
             if err.kind == "auth":
                 line = f"{source}: {name} was not sent. Sign-in expired"
                 await self._record("error", line)
                 raise ConfigEntryAuthFailed("Sign-in expired") from None
-            detail = f"code {err.code}" if err.code else "no code"
+            if still_busy(err.code):
+                detail = ("the car had not finished the previous command "
+                          "(code 8070), even after retries")
+            else:
+                detail = f"code {err.code}" if err.code else "no code"
             line = f"{source}: {name} was refused. {detail}"
             await self._record("error", line)
             raise HomeAssistantError(line) from None
+        await self._drain_pending()
         line = f"{source}: sent {name}. {summary}"
         if action == "ac_on" and options.get("temperature") is not None:
             line = f"{source}: sent {name} at {float(options['temperature']):g}°C. {summary}"
         await self._record("info", line)
         await self.async_request_refresh()
+        # The read above routinely returns the snapshot from before the
+        # command. The car uploads its new state once it has executed, so a
+        # second read a little later lets the screen catch up, the way the
+        # app re-reads after a press.
+        async def _read_again(_now) -> None:
+            await self.async_request_refresh()
+
+        async_call_later(self.hass, 15, _read_again)
         return line
 
     async def async_fetch(self, vin: str, *, source: str = "Home Assistant") -> str:
@@ -424,7 +501,7 @@ class GeelyCoordinator(DataUpdateCoordinator[dict[str, dict[str, Any]]]):
         _LOGGER.log(_LOG_LEVELS.get(level, logging.INFO), "%s", message)
         zone = self.hass.config.time_zone or "Africa/Johannesburg"
         self._command_log.append({
-            "t": datetime.now(ZoneInfo(zone)).strftime("%d %b %H:%M"),
+            "t": datetime.now(ZoneInfo(zone)).strftime("%d %b %H:%M:%S"),
             "level": level,
             "message": message,
         })
